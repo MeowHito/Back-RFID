@@ -19,6 +19,10 @@ export interface CampaignFilter {
     status?: string;
 }
 
+/** /admin/display columns a newly created campaign starts with — same as the
+ *  /event default list, but with "awards" (Award Builder) instead of "award" (old). */
+const NEW_CAMPAIGN_DISPLAY_COLUMNS = ['genRank', 'catRank', 'awards', 'sex', 'gunTime', 'netTime', 'distFromStart', 'nextStation'];
+
 @Injectable()
 export class CampaignsService {
     constructor(
@@ -72,8 +76,16 @@ export class CampaignsService {
         const providedToken = createCampaignDto.rfidToken?.trim();
         const providedRaceId = createCampaignDto.raceId?.trim();
 
+        // New events start on the Award Builder's "Awards" column instead of the
+        // older "Award" one. Saved explicitly so events created before this change
+        // (displayColumns = []) keep their old default on /event.
+        const displayColumns = Array.isArray(createCampaignDto.displayColumns) && createCampaignDto.displayColumns.length > 0
+            ? createCampaignDto.displayColumns
+            : NEW_CAMPAIGN_DISPLAY_COLUMNS;
+
         const campaign = new this.campaignModel({
             ...createCampaignDto,
+            displayColumns,
             slug,
             uuid: uuidv4(),
             rfidToken: providedToken || uuidv4(),
