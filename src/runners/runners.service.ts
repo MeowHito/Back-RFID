@@ -861,6 +861,22 @@ export class RunnersService {
      * @param startNames START checkpoint names to match, case-insensitive (defaults to ['START'])
      * @returns number of runners newly set to DQ
      */
+    private static isStoppedStatus(status: unknown): boolean {
+        return ['dnf', 'dns', 'dq'].includes(String(status || '').toLowerCase());
+    }
+
+    /**
+     * The note the system wrote when it stopped the runner ("Auto DQ: finished without a
+     * START record"), sent back unchanged because the edit form pre-fills it. Once staff lift
+     * that stop it no longer applies — keeping it would read "FINISH · Auto DQ: …".
+     * A note the admin typed or changed is kept.
+     */
+    private static isLeftoverSystemNote(incoming: string | undefined, existing: string | undefined): boolean {
+        const cur = String(existing || '').trim();
+        if (!/^auto\b/i.test(cur)) return false;
+        return incoming === undefined || String(incoming).trim() === cur;
+    }
+
     async autoDqFinishersWithoutStart(eventId: string, startNames: string[] = ['START']): Promise<number> {
         if (!Types.ObjectId.isValid(eventId)) return 0;
         const eventOid = new Types.ObjectId(eventId);
@@ -1786,16 +1802,21 @@ export class RunnersService {
         }
         const isManualStop = ['dnf', 'dns', 'dq'].includes(data.status);
         let targetStatus = data.status;
-        // Check if we're reverting FROM a stopped status (DNF/DNS/DQ)
+        // Lifting a DNF/DNS/DQ — to ANY other status, not just in_progress. Picking "Finish"
+        // straight from an Auto DQ used to save isManualStatus=false, so the next sync's
+        // Auto-DQ (no START) put the DQ back within seconds and the admin's edit was lost.
         let isRevertFromStopped = false;
+        let current: { status?: string; statusNote?: string } | null = null;
+        if (!isManualStop) {
+            current = await this.runnerModel.findById(runnerId).select('status statusNote').lean().exec() as any;
+            isRevertFromStopped = RunnersService.isStoppedStatus(current?.status);
+        }
         // When reverting to in_progress, check if runner already has timing at FINISH checkpoint
         // If so, auto-promote to 'finished' (matching racetimingms_reference revertDNFToRunning logic)
         if (targetStatus === 'in_progress') {
             try {
                 const runner = await this.runnerModel.findById(runnerId).lean().exec();
                 if (runner) {
-                    const curStatus = ((runner as any).status || '').toLowerCase();
-                    isRevertFromStopped = ['dnf', 'dns', 'dq'].includes(curStatus);
                     const TimingModel = this.runnerModel.db.model('TimingRecord');
                     const CheckpointModel = this.runnerModel.db.model('Checkpoint');
                     // Find FINISH-type checkpoints for this runner's campaign
@@ -1823,6 +1844,9 @@ export class RunnersService {
         };
         if (data.statusCheckpoint !== undefined) update.statusCheckpoint = data.statusCheckpoint;
         if (data.statusNote !== undefined) update.statusNote = data.statusNote;
+        if (isRevertFromStopped && RunnersService.isLeftoverSystemNote(data.statusNote, current?.statusNote)) {
+            update.statusNote = '';
+        }
         if (data.changedBy) update.statusChangedBy = data.changedBy;
         // Clear manual status fields when reverting to running/not_started
         // (but keep them for 'finished' — admin uses statusCheckpoint='FINISH' to override
@@ -1965,7 +1989,8 @@ export class RunnersService {
 
             const curStatus = ((runner.status || '') as string).toLowerCase();
             const isManualStop = ['dnf', 'dns', 'dq'].includes(u.status);
-            const isRevertFromStopped = u.status === 'in_progress' && ['dnf', 'dns', 'dq'].includes(curStatus);
+            // Lifting a DNF/DNS/DQ to any other status (same rule as updateStatus).
+            const isRevertFromStopped = !isManualStop && RunnersService.isStoppedStatus(curStatus);
 
             // Auto-promote to finished if runner has FINISH timing
             let targetStatus = u.status;
@@ -1986,6 +2011,9 @@ export class RunnersService {
                 // override stale RaceTiger splitDesc on the /event/[slug] STATUS column.
                 if (u.statusCheckpoint !== undefined) update.statusCheckpoint = u.statusCheckpoint;
                 if (u.statusNote !== undefined) update.statusNote = u.statusNote;
+                if (isRevertFromStopped && RunnersService.isLeftoverSystemNote(u.statusNote, runner.statusNote)) {
+                    update.statusNote = '';
+                }
             } else {
                 update.statusCheckpoint = '';
                 update.statusNote = '';

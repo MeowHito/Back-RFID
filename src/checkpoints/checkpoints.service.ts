@@ -66,24 +66,7 @@ export class CheckpointsService {
         if (!checkpoint) throw new NotFoundException('Checkpoint not found');
 
         // Detect cutoff extension → revert auto-DNF'd runners
-        if (oldCp && updateData.cutoffTime !== undefined) {
-            await this.handleCutoffExtension(
-                (oldCp as any).cutoffTime,
-                updateData.cutoffTime,
-                (oldCp as any).name,
-                String((oldCp as any).campaignId),
-                (oldCp as any).type,
-            );
-        }
-        if (oldCp && updateData.cutoffTimes !== undefined) {
-            await this.handleCutoffTimesExtension(
-                (oldCp as any).cutoffTimes || {},
-                updateData.cutoffTimes || {},
-                (oldCp as any).name,
-                String((oldCp as any).campaignId),
-                (oldCp as any).type,
-            );
-        }
+        if (oldCp) await this.handleCutoffChange(oldCp, updateData);
 
         return checkpoint;
     }
@@ -115,24 +98,7 @@ export class CheckpointsService {
         for (const cp of cutoffChanges) {
             const oldCp = oldCpMap.get(cp.id);
             if (!oldCp) continue;
-            if (cp.cutoffTime !== undefined) {
-                await this.handleCutoffExtension(
-                    (oldCp as any).cutoffTime,
-                    cp.cutoffTime,
-                    (oldCp as any).name,
-                    String((oldCp as any).campaignId),
-                    (oldCp as any).type,
-                );
-            }
-            if (cp.cutoffTimes !== undefined) {
-                await this.handleCutoffTimesExtension(
-                    (oldCp as any).cutoffTimes || {},
-                    cp.cutoffTimes || {},
-                    (oldCp as any).name,
-                    String((oldCp as any).campaignId),
-                    (oldCp as any).type,
-                );
-            }
+            await this.handleCutoffChange(oldCp, cp);
         }
     }
 
@@ -142,6 +108,56 @@ export class CheckpointsService {
 
     async deleteByCampaign(campaignId: string): Promise<void> {
         await this.checkpointModel.deleteMany({ campaignId: new Types.ObjectId(campaignId) }).exec();
+    }
+
+    /**
+     * Revert auto-cut runners after a checkpoint's cut-off was extended or removed.
+     *
+     * Compares what each distance's cut-off EFFECTIVELY was and is — per-distance
+     * `cutoffTimes`, or, only while that map is empty, the legacy `cutoffTime` for every
+     * distance (the same rule as getCutoffEntries in cutoff.util). Comparing the raw maps
+     * missed the hand-over: the Mapping page moves a legacy value into per-distance entries
+     * the first time one distance is edited, so clearing that distance looked like
+     * "nothing → nothing" and its cut-off DNFs were never lifted.
+     */
+    private async handleCutoffChange(oldCp: any, change: Partial<CreateCheckpointDto>): Promise<void> {
+        const name = oldCp.name;
+        const campaignId = String(oldCp.campaignId);
+        const type = oldCp.type;
+        if (change.cutoffTime !== undefined) {
+            await this.handleCutoffExtension(oldCp.cutoffTime, change.cutoffTime, name, campaignId, type);
+        }
+        if (change.cutoffTime === undefined && change.cutoffTimes === undefined) return;
+
+        const oldMap = (oldCp.cutoffTimes || {}) as Record<string, string>;
+        const newMap = (change.cutoffTimes !== undefined ? change.cutoffTimes || {} : oldMap) as Record<string, string>;
+        const oldLegacy = oldCp.cutoffTime;
+        const newLegacy = change.cutoffTime !== undefined ? change.cutoffTime : oldLegacy;
+        const categories = Array.from(new Set<string>([
+            ...((oldCp.distanceMappings || []) as string[]),
+            ...((change.distanceMappings || []) as string[]),
+            ...Object.keys(oldMap),
+            ...Object.keys(newMap),
+        ].filter(Boolean)));
+        await this.handleCutoffTimesExtension(
+            CheckpointsService.effectiveCutoffs(oldMap, oldLegacy, categories),
+            CheckpointsService.effectiveCutoffs(newMap, newLegacy, categories),
+            name,
+            campaignId,
+            type,
+        );
+    }
+
+    private static effectiveCutoffs(
+        map: Record<string, string>,
+        legacy: string | undefined,
+        categories: string[],
+    ): Record<string, string> {
+        const isSet = (v: unknown) => !!String(v ?? '').trim() && String(v) !== '-';
+        const perDistance = Object.entries(map || {}).filter(([, v]) => isSet(v));
+        if (perDistance.length > 0) return Object.fromEntries(perDistance);
+        if (!isSet(legacy)) return {};
+        return Object.fromEntries(categories.map(c => [c, String(legacy)]));
     }
 
     /**
